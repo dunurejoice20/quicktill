@@ -1,0 +1,142 @@
+name: QuickTill CI/CD - Blue-Green Deployment
+
+# Runs on every push to main (new release) or can be triggered manually
+# (e.g. to force a rollback swap without a new deploy).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      rollback:
+        description: "Set to 'true' to just swap slots back, without deploying new code"
+        required: false
+        default: "false"
+
+env:
+  RESOURCE_GROUP: quicktill-rg-sa
+  WEBAPP_NAME: quicktill-rejoice20
+  IMAGE_NAME: rejoicee/quicktill
+
+jobs:
+  # ---------------------------------------------------------------------
+  # JOB 1: Build the Docker image and push it to Docker Hub, tagged with
+  # the exact Git commit SHA. This is our "versioning strategy" - never
+  # relying on a bare "latest" tag, so we always know exactly which
+  # commit produced the image running in any given slot.
+  # ---------------------------------------------------------------------
+  build-and-push:
+    if: github.event.inputs.rollback != 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.vars.outputs.image_tag }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set image tag from commit SHA
+        id: vars
+        run: echo "image_tag=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ steps.vars.outputs.image_tag }}
+
+  # ---------------------------------------------------------------------
+  # JOB 2: Deploy the newly built image to the STAGING slot only.
+  # Production traffic is completely untouched at this point.
+  # ---------------------------------------------------------------------
+  deploy-to-staging:
+    if: github.event.inputs.rollback != 'true'
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Point staging slot at the new image
+        run: |
+          az webapp config container set \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --name ${{ env.WEBAPP_NAME }} \
+            --slot staging \
+            --docker-custom-image-name docker.io/${{ env.IMAGE_NAME }}:${{ needs.build-and-push.outputs.image_tag }}
+
+      - name: Wait for staging container to come up
+        run: sleep 45
+
+  # ---------------------------------------------------------------------
+  # JOB 3: THE HEALTH CHECK GATE.
+  # This is the mandatory gate - it must be capable of failing.
+  # If /health does not return "healthy", the job fails, and GitHub
+  # Actions will NOT run the swap job below (it depends on this one
+  # succeeding). Broken code never reaches production.
+  # ---------------------------------------------------------------------
+  health-check:
+    if: github.event.inputs.rollback != 'true'
+    needs: deploy-to-staging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call staging /health endpoint and verify it reports healthy
+        run: |
+          STATUS=$(curl -s https://${{ env.WEBAPP_NAME }}-staging.azurewebsites.net/health | grep -o '"status":"healthy"' || true)
+          if [ -z "$STATUS" ]; then
+            echo "Health check FAILED. Staging is not healthy. Refusing to swap."
+            curl -s https://${{ env.WEBAPP_NAME }}-staging.azurewebsites.net/health
+            exit 1
+          fi
+          echo "Health check PASSED."
+
+  # ---------------------------------------------------------------------
+  # JOB 4: SWAP. Only runs if health-check succeeded. This is the
+  # zero-downtime cutover - staging becomes production instantly.
+  # ---------------------------------------------------------------------
+  swap-to-production:
+    if: github.event.inputs.rollback != 'true'
+    needs: health-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Swap staging into production
+        run: |
+          az webapp deployment slot swap \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --name ${{ env.WEBAPP_NAME }} \
+            --slot staging \
+            --target-slot production
+
+  # ---------------------------------------------------------------------
+  # ROLLBACK PATH: triggered manually (workflow_dispatch with
+  # rollback=true), performs the same swap in reverse - since the
+  # previous version is still sitting in the other slot, untouched.
+  # ---------------------------------------------------------------------
+  rollback:
+    if: github.event.inputs.rollback == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Swap back
+        run: |
+          az webapp deployment slot swap \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --name ${{ env.WEBAPP_NAME }} \
+            --slot staging \
+            --target-slot production

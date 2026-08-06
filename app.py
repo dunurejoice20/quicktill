@@ -11,7 +11,7 @@ app = Flask(__name__)
 APP_VERSION = os.environ.get("APP_VERSION", "1.0.0")
 DEPLOY_COLOR = os.environ.get("DEPLOY_COLOR", "blue")
 
-DB_PATH = "/tmp/quicktill.db"
+DB_PATH = os.environ.get("DB_PATH", "/tmp/quicktill.db")
 
 
 def init_db():
