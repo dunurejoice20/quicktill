@@ -41,7 +41,7 @@ PAGE = """
 <body>
   <h1>QuickTill</h1>
   <p>Deploy slot: <strong>{{ color }}</strong> &nbsp;|&nbsp; Version: <strong>{{ version }}</strong></p>
-  <button onclick="checkout()">Buy Widget - $9.99</button>
+  <button onclick="checkout()">Buy Widget - $12.99</button>
   <p id="result"></p>
 
   <script>
